@@ -10,6 +10,9 @@ SCOPE="${UPDATE_SCOPE:-full}"
 LOCK=/run/lock/docker-ip-ssl-proxy-update.lock
 BACKUP_ROOT="$ROOT/.updates"
 STATE_FILE="$BACKUP_ROOT/applied-$SCOPE"
+# 程序快照只保留最近 N 份，避免长期运行把磁盘写满
+KEEP="${KEEP_BACKUPS:-5}"
+case "$KEEP" in ''|*[!0-9]*|0) KEEP=5;; esac
 LOG_PREFIX="[updater:$SCOPE]"
 
 log(){ echo "$(date '+%F %T') $LOG_PREFIX $*"; }
@@ -47,9 +50,18 @@ sync_dir(){
   fi
   ( cd "${src%/}" && tar cf - "${tar_excludes[@]}" . ) | ( cd "$dst" && tar xf - )
 }
+# 只保留最近 KEEP 份程序快照；回滚只用本轮新建的快照，删旧快照不影响回滚
+prune_backups(){
+  local dirs=() d i
+  for d in "$BACKUP_ROOT"/[0-9]*-"$SCOPE"; do [ -d "$d" ] && dirs+=("$d"); done
+  # 目录名以时间戳开头，glob 结果已按时间升序
+  for ((i = 0; i < ${#dirs[@]} - KEEP; i++)); do rm -rf -- "${dirs[i]}"; done
+}
 cd "$ROOT" || { log "项目目录不存在: $ROOT"; exit 1; }
 [ -d .git ] || { log "不是 git 仓库: $ROOT"; exit 1; }
 mkdir -p "$BACKUP_ROOT"
+# 每轮都清理一次，历史上已堆积的快照即使没有新版本也会被回收
+prune_backups
 
 fetch_ok=0
 for attempt in 1 2 3; do
@@ -65,11 +77,14 @@ TARGET=$(git rev-parse "origin/$BRANCH")
 CURRENT=$(cat "$STATE_FILE" 2>/dev/null || git rev-parse HEAD)
 # 状态文件可能记录了已完成，但实际文件未落地（历史缺陷或人工干预）。
 # 因此除了比对提交号，还要校验受管目录内容确实与目标一致，否则强制重新同步。
+# issuer/state、human-gate/data 是运行时数据，同步时原地保留，校验也必须排除，
+# 否则其中的 .gitkeep 等文件一旦变化就永远同步不回来，导致每轮都强制重新部署。
 content_matches(){
+  local keep=(':(exclude)issuer/state' ':(exclude)human-gate/data')
   if [ "$SCOPE" = cert-only ]; then
-    git diff --quiet "$TARGET" -- issuer deploy 2>/dev/null
+    git diff --quiet "$TARGET" -- issuer deploy "${keep[@]}" 2>/dev/null
   else
-    git diff --quiet "$TARGET" -- issuer deploy human-gate docker-compose.yaml nginx/nginx.conf 2>/dev/null
+    git diff --quiet "$TARGET" -- issuer deploy human-gate docker-compose.yaml nginx/nginx.conf "${keep[@]}" 2>/dev/null
   fi
 }
 if [ "$CURRENT" = "$TARGET" ]; then
@@ -89,6 +104,7 @@ trap cleanup EXIT
 log "发现新版本 ${CURRENT:0:7} -> ${TARGET:0:7}"
 git worktree add -q --detach "$STAGE" "$TARGET" || { log "创建临时worktree失败"; exit 1; }
 mkdir -p "$BACKUP"
+prune_backups
 
 if [ "$SCOPE" = full ]; then
   cp -a .env "$STAGE/.env" 2>/dev/null || true
