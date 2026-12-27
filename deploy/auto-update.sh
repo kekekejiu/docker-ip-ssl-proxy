@@ -50,6 +50,21 @@ sync_dir(){
   fi
   ( cd "${src%/}" && tar cf - "${tar_excludes[@]}" . ) | ( cd "$dst" && tar xf - )
 }
+# 回滚源在目标目录内。两个方向共用排除项，避免同步时删除仓库和快照。
+sync_full(){
+  sync_dir "$1/" "$ROOT/" --delete \
+    --exclude '.git' --exclude '.updates/' --exclude '.env' \
+    --exclude 'nginx/http.d/' --exclude 'nginx/stream.d/' \
+    --exclude 'nginx/cert/' --exclude 'nginx/log/' \
+    --exclude 'issuer/state/' --exclude 'human-gate/data/'
+}
+
+check_tls(){
+  if [[ $SCOPE == full && -n ${TLS_CHECK_PORT:-} ]]; then
+    PROJECT_DIR="$ROOT" TLS_CHECK_PORT="$TLS_CHECK_PORT" bash "$ROOT/deploy/check-tls.sh"
+  fi
+}
+
 # 只保留最近 KEEP 份程序快照；回滚只用本轮新建的快照，删旧快照不影响回滚
 prune_backups(){
   local dirs=() d i
@@ -63,14 +78,21 @@ mkdir -p "$BACKUP_ROOT"
 # 每轮都清理一次，历史上已堆积的快照即使没有新版本也会被回收
 prune_backups
 
+# 兼容没有 timeout 的旧节点。
+fetch_cmd=(git fetch -q origin "$BRANCH")
+if command -v timeout >/dev/null 2>&1; then
+  fetch_cmd=(timeout 60 "${fetch_cmd[@]}")
+fi
 fetch_ok=0
 for attempt in 1 2 3; do
-  if git fetch -q origin "$BRANCH"; then fetch_ok=1; break; fi
+  # 只限制拉取时长，避免在部署或回滚过程中强行中断。
+  if "${fetch_cmd[@]}"; then fetch_ok=1; break; fi
   log "git fetch 第${attempt}次失败，稍后重试"
   sleep $((attempt * 5))
 done
 if [ "$fetch_ok" -ne 1 ]; then
   log "GitHub暂时不可达，跳过本轮并保留当前版本"
+  check_tls
   exit 0
 fi
 TARGET=$(git rev-parse "origin/$BRANCH")
@@ -90,6 +112,7 @@ content_matches(){
 if [ "$CURRENT" = "$TARGET" ]; then
   if content_matches; then
     log "已是最新版 ${TARGET:0:7}"
+    check_tls
     exit 0
   fi
   log "状态记录为 ${TARGET:0:7} 但文件不一致，强制重新同步"
@@ -103,7 +126,7 @@ trap cleanup EXIT
 
 log "发现新版本 ${CURRENT:0:7} -> ${TARGET:0:7}"
 git worktree add -q --detach "$STAGE" "$TARGET" || { log "创建临时worktree失败"; exit 1; }
-mkdir -p "$BACKUP"
+(umask 077 && mkdir "$BACKUP")
 prune_backups
 
 if [ "$SCOPE" = full ]; then
@@ -112,11 +135,7 @@ if [ "$SCOPE" = full ]; then
   # 备份程序快照和本机环境；持久化目录始终原地保留。
   git archive HEAD | tar -x -C "$BACKUP"
   cp -a .env "$BACKUP/.env" 2>/dev/null || true
-  sync_dir "$STAGE/" "$ROOT/" --delete \
-    --exclude '.git' --exclude '.updates/' --exclude '.env' \
-    --exclude 'nginx/http.d/' --exclude 'nginx/stream.d/' \
-    --exclude 'nginx/cert/' --exclude 'nginx/log/' \
-    --exclude 'issuer/state/' --exclude 'human-gate/data/'
+  sync_full "$STAGE"
 else
   # API 后端节点：只更新证书签发器和自动更新器，绝不碰 compose/nginx/human-gate。
   cp -a issuer "$BACKUP/issuer"
@@ -129,10 +148,7 @@ fi
 rollback(){
   log "健康检查失败，回滚到 ${CURRENT:0:7}"
   if [ "$SCOPE" = full ]; then
-    sync_dir "$BACKUP/" "$ROOT/" --delete \
-      --exclude '.env' --exclude 'nginx/http.d/' --exclude 'nginx/stream.d/' \
-      --exclude 'nginx/cert/' --exclude 'nginx/log/' \
-      --exclude 'issuer/state/' --exclude 'human-gate/data/'
+    sync_full "$BACKUP"
     [ -f "$BACKUP/.env" ] && cp -a "$BACKUP/.env" "$ROOT/.env"
     docker compose up -d --build >/dev/null 2>&1 || true
     docker compose up -d --force-recreate human-gate >/dev/null 2>&1 || true
@@ -171,3 +187,4 @@ if [ -f "$ROOT/deploy/auto-update.sh" ]; then
   install -m 0755 "$ROOT/deploy/auto-update.sh" /usr/local/sbin/docker-ip-ssl-proxy-update
 fi
 log "更新成功 ${TARGET:0:7}；本机配置/证书/密钥均保留"
+check_tls

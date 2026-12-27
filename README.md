@@ -22,6 +22,14 @@ bash deploy/install-auto-update.sh cert-only
 
 更新器会保留本机 `.env`、`nginx/http.d/`、`nginx/stream.d/`、证书、日志、issuer状态和human-gate密钥。新版会先在临时目录执行 `docker compose config`，部署后检查容器、nginx配置和human-gate健康状态；失败自动回滚。`cert-only` 模式不修改compose/nginx，也会拒绝human-gate容器存在。
 
+### 更新失败与证书加载检查
+
+完整部署和回滚都保留 `.git` 与 `.updates/`。快照可能含本机配置，仅供本机恢复，默认保留最近 5 份。宿主机安装了 `timeout` 时每次拉取最多等待 60 秒，连续三次失败时保留当前版本，等待下一轮。
+
+普通反代节点可在安装更新器后，向 `/etc/default/docker-ip-ssl-proxy-updater` 添加 `TLS_CHECK_PORT=10086`，使用本机实际提供 IP 证书的默认 HTTPS 端口。更新器在成功更新、无需更新或远端暂时不可达时核对该端口。未设置端口或使用 `cert-only` 时跳过检查。已在 systemd 中单独核对证书的节点只需保留一种检查方式。
+
+检查依赖宿主机的 OpenSSL、timeout、系统信任链和 Docker。脚本比较本机默认站点和磁盘的叶证书指纹，连续两次不一致时先验证证书链、IP 和 Nginx 配置，再平滑重载并复查。连接、校验或复查失败均返回非零状态。检查本身不会签发证书。可用 `bash tests/renewal-guard.sh` 离线模拟更新失败及证书重载。
+
 ## 人机验证闸门（human-gate）
 
 本项目已内置人机验证闸门：**反代站点默认开启**，访客首次访问网页需通过滑块验证，

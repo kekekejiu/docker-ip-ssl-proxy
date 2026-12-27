@@ -1,11 +1,12 @@
 # 含 ZeroSSL API key，切勿提交
 .env
+.env.*
+!.env.example
+.updates/
 
-# 运行时生成的证书与私钥
-nginx/cert/*.crt
-nginx/cert/*.key
-nginx/cert/.ip
-nginx/cert/.reload
+# 证书、私钥、暂存文件和信号
+nginx/cert/*
+!nginx/cert/.gitkeep
 
 # 日志与状态
 nginx/log/*
