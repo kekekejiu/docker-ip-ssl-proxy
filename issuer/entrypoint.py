@@ -8,6 +8,7 @@
 import datetime
 import os
 import re
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import http_verify
+import renewal
 import webroot_verify
 import zerossl
 
@@ -131,7 +133,7 @@ def load_settings():
         "ip": ip,
         "validity_days": env_int("CERT_VALIDITY_DAYS", 90),
         "renew_before_days": env_int("RENEW_BEFORE_DAYS", 30),
-        "check_interval": env_int("CHECK_INTERVAL_HOURS", 12) * 3600,
+        "check_interval": max(1, env_int("CHECK_INTERVAL_HOURS", 12)) * 3600,
         "verify_port": env_int("VERIFY_PORT", 80),
         "verify_mode": (os.environ.get("VERIFY_MODE") or "standalone").strip().lower(),
         "verify_webroot": (os.environ.get("VERIFY_WEBROOT") or "").strip(),
@@ -154,12 +156,11 @@ def cert_paths(ip):
 
 def days_left(crt_path, ip):
     """返回本地证书剩余天数；证书不存在或 SAN 不含该 IP 时返回 None。"""
-    import subprocess
     if not os.path.exists(crt_path):
         return None
-    proc = subprocess.run(["openssl", "x509", "-in", crt_path, "-noout", "-text", "-enddate"],
+    proc = subprocess.run(["openssl", "x509", "-in", crt_path, "-noout", "-ext", "subjectAltName", "-enddate"],
                           capture_output=True, text=True)
-    if proc.returncode != 0 or ("IP Address:%s" % ip) not in proc.stdout:
+    if proc.returncode != 0 or not re.search(r"IP Address:" + re.escape(ip) + r"(?![0-9.])", proc.stdout):
         return None
     for line in proc.stdout.splitlines():
         if line.startswith("notAfter="):
@@ -174,11 +175,7 @@ def days_left(crt_path, ip):
 
 
 def write_atomic(path, content, mode=0o644):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(content)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    renewal.atomic(path, content, mode)
 
 
 _PEM_CERT_RE = re.compile(
@@ -251,13 +248,15 @@ def repair_existing_fullchain(paths):
     return True
 
 
-def validate_certificate_pair(fullchain, key_path):
+def validate_certificate_pair(fullchain, key_path, ip=None):
     """写入前校验 fullchain 可解析，并确认站点证书与私钥公钥一致。"""
     cert_tmp = key_path + ".fullchain.check"
     pub_cert = key_path + ".cert.pub"
     pub_key = key_path + ".key.pub"
     try:
         write_atomic(cert_tmp, fullchain)
+        if ip and (days_left(cert_tmp, ip) or 0) <= 0:
+            raise zerossl.ZeroSSLError("证书已过期或 IP 不匹配")
         subprocess.run(["openssl", "x509", "-in", cert_tmp, "-noout", "-subject", "-issuer"],
                        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with open(pub_cert, "wb") as out:
@@ -288,12 +287,13 @@ def reload_nginx():
     target = (os.environ.get("NGINX_CONTAINER") or "").strip()
     if target and os.path.exists("/var/run/docker.sock"):
         if docker_exec_reload(target):
-            return
+            return True
         log("  socket 重载失败，退回信号文件方式")
 
     write_atomic(os.path.join(CERT_DIR, ".reload"),
                  datetime.datetime.now().isoformat() + "\n")
     log("  已写入 reload 信号")
+    return False
 
 
 def docker_exec_reload(container):
@@ -323,6 +323,10 @@ def docker_exec_reload(container):
         status, data = api("POST", "/exec/%s/start" % exec_id, {"Detach": False, "Tty": False})
         if status != 200:
             log("  启动 exec 失败 (HTTP %s)" % status)
+            return False
+        status, info = api("GET", "/exec/%s/json" % exec_id)
+        if status != 200 or _json.loads(info).get("ExitCode") != 0:
+            log("  nginx 重载未成功")
             return False
         log("  已通知容器 %s 重载 nginx" % container)
         return True
@@ -355,111 +359,135 @@ def wait_until_issued(api_key, cert_id, timeout=900, interval=15):
     raise zerossl.ZeroSSLError("等待签发超时")
 
 
-def issue_once(cfg):
+def validate_order(cfg, guard, cert):
     ip, api_key = cfg["ip"], cfg["api_key"]
-    paths = cert_paths(ip)
-    key_tmp = paths["key"] + ".new"
-
-    log("1/6 生成私钥与 CSR (CN=%s)" % ip)
-    csr = zerossl.generate_key_and_csr(ip, key_tmp)
-    os.chmod(key_tmp, 0o600)
-
-    log("2/6 创建 %d 天证书" % cfg["validity_days"])
-    cert = zerossl.create_certificate(api_key, ip, csr, cfg["validity_days"])
-    cert_id = cert["id"]
-    log("  证书 ID: %s" % cert_id)
+    if cert["status"] == "issued":
+        return cert
+    if cert["status"] not in ("draft", "pending_validation"):
+        return wait_until_issued(api_key, cert["id"])
 
     url, content = zerossl.extract_http_challenge(cert, ip)
     url_path = "/" + url.split("/", 3)[-1]
-
+    if not re.fullmatch(r"http://" + re.escape(ip) + r"/\.well-known/pki-validation/[A-Za-z0-9_-]+\.txt", url):
+        raise zerossl.ZeroSSLError("验证路径不合法")
     if cfg["verify_mode"] == "webroot":
-        log("3/6 webroot 模式：写入校验文件到 %s" % cfg["verify_webroot"])
         verifier = webroot_verify.serve(cfg["verify_webroot"], {url_path: content})
     else:
-        log("3/6 standalone 模式：临时监听 %d 端口" % cfg["verify_port"])
         verifier = http_verify.serve(cfg["verify_port"], {url_path: content})
 
     with verifier:
-        ok, detail = http_verify.self_check(url, content)
-        log("  自检: %s (%s)" % ("通过" if ok else "未通过", detail))
+        ok, _ = http_verify.self_check(url, content)
         if not ok:
-            if os.path.exists(key_tmp):
-                os.remove(key_tmp)
-            hint = ("webroot 模式下请确认该目录确实是 80 端口站点的根目录，"
-                    "且站点没有强制跳转 HTTPS（ZeroSSL 不接受 3xx）"
-                    if cfg["verify_mode"] == "webroot"
-                    else "请确认防火墙/安全组已放通 80 端口入站")
-            raise zerossl.ZeroSSLError(
-                "外部无法访问 http://%s%s —— %s" % (ip, url_path, hint))
+            raise zerossl.ZeroSSLError("HTTP 文件验证自检失败，请检查 80 端口与验证目录")
+        if not guard.pending.get("validation_started"):
+            zerossl.start_validation(api_key, cert["id"])
+            guard.pending["validation_started"] = True
+            guard.save()
+        return wait_until_issued(api_key, cert["id"])
 
-        log("4/6 触发验证 (HTTP_CSR_HASH)")
-        zerossl.start_validation(api_key, cert_id)
 
-        log("5/6 等待签发")
-        final = wait_until_issued(api_key, cert_id)
-    log("  验证资源已释放")
+def install(paths, fullchain, chain, key):
+    """Replace the leaf last. Keep the staged key until every write succeeds."""
+    old = {k: Path(p).read_bytes() if os.path.exists(p) else None for k, p in paths.items()}
+    modes = {"crt": 0o644, "chain": 0o644, "key": 0o600}
+    changed = []
+    try:
+        for name, value in (("chain", chain), ("key", key), ("crt", fullchain)):
+            write_atomic(paths[name], value, modes[name])
+            changed.append(name)
+    except Exception:
+        for name in reversed(changed):
+            if old[name] is None:
+                Path(paths[name]).unlink(missing_ok=True)
+            else:
+                write_atomic(paths[name], old[name], modes[name])
+        raise
 
-    log("6/6 合并叶证书 + CA 链 + R46 交叉签名证书并写入 %s" % CERT_DIR)
-    crt, chain = zerossl.download_certificate(api_key, cert_id)
+
+def issue_once(cfg, guard):
+    ip, api_key = cfg["ip"], cfg["api_key"]
+    cert, csr = guard.prepare(api_key)
+    if cert is None:
+        cert = zerossl.create_certificate(api_key, ip, csr, cfg["validity_days"])
+        if not re.fullmatch("[A-Za-z0-9_-]+", cert["id"]) or cert["common_name"] != ip:
+            raise zerossl.ZeroSSLError("新订单与本机不匹配")
+        guard.pending["id"] = cert["id"]
+        guard.save()
+    else:
+        log("恢复原订单，跳过新建")
+
+    final = validate_order(cfg, guard, cert)
+    crt, chain = zerossl.download_certificate(api_key, cert["id"])
     fullchain, normalized_chain = build_fullchain(crt, chain)
-    validate_certificate_pair(fullchain, key_tmp)
-    write_atomic(paths["crt"], fullchain)
-    write_atomic(paths["chain"], normalized_chain)
-    os.replace(key_tmp, paths["key"])
-    os.chmod(paths["key"], 0o600)
-    log("  完整链顺序: certificate.crt -> ca_bundle.crt -> R46(USERTrust交叉签名)")
-    for label, p in (("完整证书链", paths["crt"]), ("CA链", paths["chain"]), ("私钥", paths["key"])):
-        log("  %s -> %s" % (label, p))
-
-    reload_nginx()
+    validate_certificate_pair(fullchain, str(guard.key), ip)
+    install(cert_paths(ip), fullchain, normalized_chain, guard.key.read_bytes())
+    if not reload_nginx() and os.environ.get("RENEWAL_HEALTH") == "1":
+        raise zerossl.ZeroSSLError("已安装证书，等待重试 Nginx 重载")
+    guard.completed(cert["id"])
     log("完成，到期时间 %s" % final.get("expires"))
     return final
+
+
+def mark_guard_ready():
+    """Full-stack deployments can observe initialization on the gate health check."""
+    if os.environ.get("RENEWAL_HEALTH") != "1":
+        return
+    marker = Path(CERT_DIR) / ".renewal-guard-v1"
+    if not marker.exists():
+        # Load the new include once on existing bind-mounted nginx deployments.
+        try:
+            if reload_nginx():
+                write_atomic(marker, "ok\n")
+        except OSError:
+            log("无法更新健康检查标记，继续检查证书")
+
+
+def check_once(cfg):
+    with renewal.exclusive(STATE_DIR):
+        ip = cfg["ip"]
+        guard = renewal.Guard(STATE_DIR, ip, log)
+        paths = cert_paths(ip)
+        write_atomic(os.path.join(CERT_DIR, ".ip"), ip + "\n")
+        force = os.environ.get("FORCE_ISSUE", "").lower() in ("1", "true", "yes")
+        if not force and guard.data.pop("force_consumed", False):
+            guard.save()
+        force = force and not guard.data.get("force_consumed")
+        left = days_left(paths["crt"], ip)
+        guard.expiry(left)
+        if not guard.pending and repair_existing_fullchain(paths):
+            reload_nginx()
+        mark_guard_ready()
+        if not guard.pending and not force and left is not None and left > cfg["renew_before_days"]:
+            log("证书剩余 %.1f 天，无需续期" % left)
+            return cfg["check_interval"]
+        try:
+            issue_once(cfg, guard)
+        except renewal.Hold as exc:
+            guard.alert("hold", str(exc))
+            return 1800
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, zerossl.ZeroSSLError) else type(exc).__name__
+            log("续期失败，保留状态，30 分钟后复查 (%s)" % reason)
+            guard.failed(type(exc).__name__)
+            return 1800
+        return cfg["check_interval"]
+
 
 def main():
     os.makedirs(CERT_DIR, exist_ok=True)
     os.makedirs(STATE_DIR, exist_ok=True)
-
     cfg = load_settings()
     log("目标 IP: %s | 有效期 %d 天 | 剩余 %d 天内续期 | 每 %d 小时检查"
         % (cfg["ip"], cfg["validity_days"], cfg["renew_before_days"], cfg["check_interval"] // 3600))
-
-    # 把最终确定的 IP 写出来，供 nginx 容器在自动探测模式下读取
-    write_atomic(os.path.join(CERT_DIR, ".ip"), cfg["ip"] + "\n")
-
-    paths = cert_paths(cfg["ip"])
-    if repair_existing_fullchain(paths):
-        reload_nginx()
-    force = os.environ.get("FORCE_ISSUE", "").lower() in ("1", "true", "yes")
-
     while True:
-        left = days_left(paths["crt"], cfg["ip"])
-        if force:
-            reason = "FORCE_ISSUE 已启用"
-        elif left is None:
-            reason = "尚无该 IP 的有效证书"
-        elif left <= cfg["renew_before_days"]:
-            reason = "剩余 %.1f 天，已达续期阈值" % left
-        else:
-            log("证书剩余 %.1f 天，无需续期。%d 小时后再次检查"
-                % (left, cfg["check_interval"] // 3600))
-            time.sleep(cfg["check_interval"])
-            continue
-
-        log("开始签发（原因: %s）" % reason)
         try:
-            issue_once(cfg)
-            force = False
-        except zerossl.ZeroSSLError as exc:
-            log("签发失败: %s" % exc)
-            log("将在 30 分钟后重试")
-            time.sleep(1800)
-            continue
+            interval = check_once(cfg)
         except Exception as exc:
-            log("未预期错误: %r" % exc)
-            time.sleep(1800)
-            continue
+            # Never issue on a lock error, corrupt state or an unwritable volume.
+            log("无法安全检查续期，30 分钟后复查 (%s)" % type(exc).__name__)
+            interval = 1800
+        time.sleep(interval)
 
-        time.sleep(cfg["check_interval"])
 
 if __name__ == "__main__":
     sys.exit(main())

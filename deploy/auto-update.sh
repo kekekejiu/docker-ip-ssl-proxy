@@ -138,7 +138,8 @@ if [ "$SCOPE" = full ]; then
   sync_full "$STAGE"
 else
   # API 后端节点：只更新证书签发器和自动更新器，绝不碰 compose/nginx/human-gate。
-  cp -a issuer "$BACKUP/issuer"
+  mkdir -p "$BACKUP/issuer"
+  sync_dir "$ROOT/issuer/" "$BACKUP/issuer/" --exclude state
   [ -d deploy ] && cp -a deploy "$BACKUP/deploy" || true
   mkdir -p "$ROOT/issuer" "$ROOT/deploy"
   sync_dir "$STAGE/issuer/" "$ROOT/issuer/" --delete --exclude 'state'
@@ -153,7 +154,7 @@ rollback(){
     docker compose up -d --build >/dev/null 2>&1 || true
     docker compose up -d --force-recreate human-gate >/dev/null 2>&1 || true
   else
-    rm -rf "$ROOT/issuer"; cp -a "$BACKUP/issuer" "$ROOT/issuer"
+    sync_dir "$BACKUP/issuer/" "$ROOT/issuer/" --delete --exclude state
     docker compose up -d --build issuer >/dev/null 2>&1 || true
   fi
 }

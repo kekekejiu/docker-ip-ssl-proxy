@@ -20,6 +20,21 @@ location = /__gate/check {
     proxy_set_header Cookie $http_cookie;
 }
 
+# 仅在已有健康检查上标识本机已初始化续期保护，不返回订单或配置。
+location = /__gate/healthz {
+    set $renewal_guard "";
+    if (-f /etc/nginx/cert/.renewal-guard-v1) {
+        set $renewal_guard "enabled";
+    }
+    add_header X-Renewal-Guard $renewal_guard;
+    proxy_pass http://127.0.0.1:9200;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    access_log off;
+}
+
 # 闸门页面与接口（验证页 / 生成滑块 / 校验）：直接转发，不参与鉴权
 location /__gate/ {
     proxy_pass http://127.0.0.1:9200;

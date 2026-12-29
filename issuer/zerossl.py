@@ -18,34 +18,58 @@ class ZeroSSLError(RuntimeError):
     pass
 
 
-def _request(method, path, access_key, data=None, timeout=60):
-    url = "%s%s?%s" % (API_BASE, path, urllib.parse.urlencode({"access_key": access_key}))
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _request(method, path, access_key, data=None, timeout=60, params=None):
+    query = urllib.parse.urlencode(dict(params or {}, access_key=access_key))
+    url = "%s%s?%s" % (API_BASE, path, query)
     body = urllib.parse.urlencode(data).encode() if data else None
     req = urllib.request.Request(url, data=body, method=method)
     req.add_header("User-Agent", USER_AGENT)
     if body:
         req.add_header("Content-Type", "application/x-www-form-urlencoded")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", "replace")
-        raise ZeroSSLError("HTTP %s: %s" % (exc.code, raw[:800])) from exc
-    except urllib.error.URLError as exc:
-        raise ZeroSSLError("网络请求失败: %s" % exc.reason) from exc
+        raise ZeroSSLError("HTTP %s" % exc.code) from None
+    except urllib.error.URLError:
+        raise ZeroSSLError("网络请求失败") from None
     return raw
 
 
-def _request_json(method, path, access_key, data=None, timeout=60):
-    raw = _request(method, path, access_key, data=data, timeout=timeout)
+def _request_json(method, path, access_key, data=None, timeout=60, params=None):
+    raw = _request(method, path, access_key, data=data, timeout=timeout, params=params)
     try:
         payload = json.loads(raw)
-    except ValueError as exc:
-        raise ZeroSSLError("响应不是合法 JSON: %s" % raw[:500]) from exc
-    # ZeroSSL 在业务错误时仍可能返回 HTTP 200，需要检查 success 字段
-    if isinstance(payload, dict) and payload.get("success") is False:
-        raise ZeroSSLError("API 返回错误: %s" % json.dumps(payload.get("error", payload), ensure_ascii=False))
+    except ValueError:
+        raise ZeroSSLError("响应不是合法 JSON") from None
+    if not isinstance(payload, dict) or payload.get("success", True) in (False, 0, "0"):
+        raise ZeroSSLError("ZeroSSL API 返回错误")
     return payload
+
+
+def list_orders(access_key, ip):
+    """Read the newest orders before committing to a new POST. Fail closed."""
+    page = _request_json("GET", "/certificates", access_key,
+                         params={"search": ip, "limit": 25, "page": 1})
+    rows = page.get("results")
+    count = page.get("total_count")
+    if (not isinstance(rows, list) or not isinstance(count, int) or count < len(rows)
+            or len(rows) != min(count, 25)):
+        raise ZeroSSLError("订单列表不完整")
+    if any(not all(row.get(k) for k in ("id", "status", "created", "common_name"))
+           for row in rows):
+        raise ZeroSSLError("订单字段缺失")
+    if any(a["created"] < b["created"] for a, b in zip(rows, rows[1:])):
+        raise ZeroSSLError("订单顺序异常")
+    exact = [row for row in rows if row["common_name"] == ip]
+    if len(exact) != len(rows) and count > len(rows):
+        raise ZeroSSLError("搜索结果包含其他地址，无法确认最近订单")
+    return exact
 
 
 def generate_key_and_csr(ip, key_path, key_bits=2048):
@@ -81,11 +105,11 @@ def extract_http_challenge(cert_obj, ip):
     if entry is None and len(methods) == 1:
         entry = next(iter(methods.values()))
     if not entry:
-        raise ZeroSSLError("响应中没有 %s 的文件验证信息: %s" % (ip, json.dumps(methods)[:500]))
+        raise ZeroSSLError("响应中缺少文件验证信息")
     url = entry.get("file_validation_url_http")
     content = entry.get("file_validation_content")
     if not url or not content:
-        raise ZeroSSLError("文件验证字段缺失: %s" % json.dumps(entry)[:500])
+        raise ZeroSSLError("文件验证字段缺失")
     if isinstance(content, str):
         content = [content]
     return url, "\n".join(content) + "\n"
@@ -108,7 +132,7 @@ def download_certificate(access_key, cert_id):
     crt = payload.get("certificate.crt")
     chain = payload.get("ca_bundle.crt") or ""
     if not crt:
-        raise ZeroSSLError("下载响应缺少 certificate.crt: %s" % json.dumps(payload)[:300])
+        raise ZeroSSLError("下载响应缺少 certificate.crt")
     return crt, chain
 
 

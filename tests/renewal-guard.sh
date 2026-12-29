@@ -67,6 +67,22 @@ for marker in .env nginx/{cert,http.d}/marker human-gate/data/marker issuer/stat
 done
 echo "PASS update, runtime exclusions, cert-only isolation and rollback"
 
+# 即使在健康检查期间签发器保存了新订单，回滚也不能还原旧状态。
+(
+  docker(){
+    if [[ $* == 'compose up -d --build --force-recreate issuer' ]]; then
+      echo pending > "$PROJECT_DIR/issuer/state/marker"
+      return 1
+    fi
+    return 0
+  }
+  export -f docker
+  if UPDATE_SCOPE=cert-only bash "$tmp/update"; then echo "应触发证书模式回滚" >&2; exit 1; fi
+  [[ $(cat issuer/version) == old && $(cat issuer/state/marker) == pending ]]
+  [[ ! -e $(echo .updates/*-cert-only/issuer/state/marker) ]]
+  echo "PASS cert-only rollback preserves new pending order"
+)
+
 # 模拟证书与服务状态，断言只有证书和配置都有效时才能重载。
 echo 192.0.2.1 >nginx/cert/.ip
 timeout(){
